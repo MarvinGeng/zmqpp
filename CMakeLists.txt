@@ -1,9 +1,8 @@
 # ZMQPP Cmake build description.
 # ==============================
 #
-# CMake should find the zmq libraries / headers automatically if they are
-# installed system-wide. If CMake cannot find them not, or you would like to
-# use custom built ones, set these variables:
+# Set ZeroMQ_DIR to the directory containing ZeroMQConfig.cmake to select
+# a particular libzmq build. For libraries without a CMake package, set:
 #
 #   - ZEROMQ_LIB_DIR to the directory where libzmq / libzmq-shared is located
 #
@@ -11,19 +10,15 @@
 #
 
 
-cmake_minimum_required(VERSION 2.8.12)
+cmake_minimum_required(VERSION 3.10)
 project(zmqpp)
 enable_testing()
 
-# prepare C++11
-set(CMAKE_CXX_FLAGS "-std=c++11 ${CMAKE_CXX_FLAGS}")
-
-# show all warnings
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -pedantic")
-
-# Set compiler flags that don't work on Windows
+set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 if(NOT MSVC)
-	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wextra")
+  add_compile_options(-Wall -Wextra -pedantic)
 endif()
 
 
@@ -44,7 +39,7 @@ set( ZMQPP_LIBZMQ_CMAKE   false   CACHE BOOL "libzmq is build through cmake too"
 set( ZMQPP_BUILD_STATIC   true   CACHE BOOL "Build the ZMQPP static library" )
 set( ZMQPP_BUILD_SHARED   true   CACHE BOOL "Build the ZMQPP dynamic library" )
 
-set( ZMQPP_BUILD_EXAMPLES false   CACHE BOOL "Build the ZMQPP examples" )
+set( ZMQPP_BUILD_EXAMPLES true   CACHE BOOL "Build the ZMQPP examples" )
 set( ZMQPP_BUILD_CLIENT   false   CACHE BOOL "Build the ZMQPP client" )
 set( ZMQPP_BUILD_TESTS    false   CACHE BOOL "Build the ZMQPP tests" )
 
@@ -63,9 +58,25 @@ set( ZEROMQ_INCLUDE_DIR   ""      CACHE PATH "The include directory for ZMQ" )
 # Build flags
 set( IS_TRAVIS_CI_BUILD   true    CACHE BOOL "Defines TRAVIS_CI_BUILD - Should the tests avoid running cases where memory is scarce." )
 
-# Find zmq.h and add its dir to the includes
-find_path(ZEROMQ_INCLUDE zmq.h PATHS ${ZEROMQ_INCLUDE_DIR})
-include_directories(${ZEROMQ_INCLUDE_DIR} ${ZEROMQ_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/src )
+if(NOT ZMQPP_LIBZMQ_CMAKE AND NOT ZEROMQ_LIB_DIR AND NOT ZEROMQ_INCLUDE_DIR
+   AND ZMQPP_LIBZMQ_NAME_STATIC STREQUAL "zmq-static" AND ZMQPP_LIBZMQ_NAME_SHARED STREQUAL "zmq")
+  if(MSVC_CXX_ARCHITECTURE_ID STREQUAL "x64")
+    set(_zmqpp_zeromq_hint
+      "${CMAKE_CURRENT_SOURCE_DIR}/build/libzmq-curve"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../libzmq/build/vs2022-x64")
+  endif()
+  find_package(ZeroMQ CONFIG QUIET HINTS ${_zmqpp_zeromq_hint})
+endif()
+
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(ZeroMQ_FOUND)
+  include_directories(${ZeroMQ_INCLUDE_DIR})
+elseif(NOT ZMQPP_LIBZMQ_CMAKE)
+  find_path(ZEROMQ_INCLUDE zmq.h HINTS ${ZEROMQ_INCLUDE_DIR})
+  include_directories(${ZEROMQ_INCLUDE})
+elseif(ZEROMQ_INCLUDE_DIR)
+  include_directories(${ZEROMQ_INCLUDE_DIR})
+endif()
 
 # Do not run some tests when building on travis-ci (this cause oom error and kill the test
 # process)
@@ -109,7 +120,7 @@ set( LIBZMQPP_SOURCES
 if (ZMQPP_BUILD_STATIC)
   add_library( zmqpp-static STATIC ${LIBZMQPP_SOURCES})
   target_compile_definitions(zmqpp-static PUBLIC ZMQ_STATIC ZMQPP_STATIC_DEFINE)
-  if (NOT ZMQPP_LIBZMQ_CMAKE)
+  if (NOT ZMQPP_LIBZMQ_CMAKE AND NOT (ZeroMQ_FOUND AND TARGET libzmq-static))
     find_library(ZEROMQ_LIBRARY_STATIC ${ZMQPP_LIBZMQ_NAME_STATIC} PATHS ${ZEROMQ_LIB_DIR})
     if (NOT ZEROMQ_LIBRARY_STATIC)
       # If libzmq was not installed through CMake, the static binary is libzmq.a not libzmq-static.a
@@ -128,13 +139,19 @@ endif() # ZMQPP_BUILD_STATIC
 # Shared lib
 if (ZMQPP_BUILD_SHARED)
   add_library( zmqpp SHARED ${LIBZMQPP_SOURCES})
-  if (NOT ZMQPP_LIBZMQ_CMAKE)
+  if (NOT ZMQPP_LIBZMQ_CMAKE AND NOT (ZeroMQ_FOUND AND TARGET libzmq))
     find_library(ZEROMQ_LIBRARY_SHARED ${ZMQPP_LIBZMQ_NAME_SHARED} PATHS ${ZEROMQ_LIB_DIR})
     target_link_libraries( zmqpp ${ZEROMQ_LIBRARY_SHARED} )
   else()
     # libzmq is the name of the target from
     # libzmq's CMake
     target_link_libraries(zmqpp libzmq)
+    if(WIN32 AND TARGET libzmq)
+      add_custom_command(TARGET zmqpp POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "$<TARGET_FILE:libzmq>" "$<TARGET_FILE_DIR:zmqpp>"
+        VERBATIM)
+    endif()
   endif()
   list( APPEND INSTALL_TARGET_LIST zmqpp)
   set( LIB_TO_LINK_TO_EXAMPLES zmqpp )
@@ -158,6 +175,11 @@ include_directories(${CMAKE_CURRENT_BINARY_DIR})
 
 if(ZMQPP_BUILD_EXAMPLES)
   find_package(Threads REQUIRED)
+  set(_zmqpp_example_library ${LIB_TO_LINK_TO_EXAMPLES})
+  if(WIN32 AND TARGET zmqpp-static)
+    # Keep the actor pipe context out of DLL teardown in the Windows examples.
+    set(_zmqpp_example_library zmqpp-static)
+  endif()
 
   set (ZMQPP_EXAMPLES
     simple_server
@@ -165,12 +187,13 @@ if(ZMQPP_BUILD_EXAMPLES)
     grasslands
     strawhouse
     woodhouse
+    stonehouse
     ironhouse
     ironhouse2)
 
   foreach( ZMQPP_EXAMPLE ${ZMQPP_EXAMPLES} )
     add_executable( zmqpp-example-${ZMQPP_EXAMPLE}  examples/${ZMQPP_EXAMPLE}.cpp )
-    target_link_libraries( zmqpp-example-${ZMQPP_EXAMPLE} ${LIB_TO_LINK_TO_EXAMPLES} ${CMAKE_THREAD_LIBS_INIT})
+    target_link_libraries( zmqpp-example-${ZMQPP_EXAMPLE} ${_zmqpp_example_library} Threads::Threads)
     list( APPEND INSTALL_TARGET_LIST zmqpp-example-${ZMQPP_EXAMPLE} )
   endforeach()
 endif()
